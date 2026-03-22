@@ -5,9 +5,14 @@ import urllib.parse
 from typing import List
 
 import httpx
+from tavily import TavilyClient
 
 
 IQS_API_KEY = os.getenv("IQS_API_KEY", "")
+
+# Tavily search API
+TAVILY_API_KEY = os.getenv("TAVILY_API_KEY", "")
+SEARCH_PROVIDER = os.getenv("SEARCH_PROVIDER", "")  # 'serper', 'iqs', 'tavily', or '' for auto
 IQS_BASE = "https://cloud-iqs.aliyuncs.com"
 IQS_TIMEOUT = 15
 
@@ -145,6 +150,56 @@ def _format_serper_results(query: str, data: dict) -> str:
     return content
 
 
+def tavily_search(query: str) -> str:
+    """Search using Tavily API, returns formatted results matching existing style."""
+    if not TAVILY_API_KEY:
+        print("[search] No Tavily API key configured, falling back to Serper")
+        return serper_search(query)
+
+    try:
+        client = TavilyClient(api_key=TAVILY_API_KEY)
+        response = client.search(
+            query=query,
+            max_results=10,
+            search_depth="advanced",
+        )
+        results = response.get("results", [])
+        if not results:
+            return f"No results found for '{query}'. Try with a more general query."
+
+        web_snippets = []
+        for idx, item in enumerate(results, 1):
+            title = item.get("title", "Untitled")
+            link = item.get("url", "")
+            snippet = item.get("content", "")
+
+            source_str = ""
+            if link:
+                try:
+                    hostname = urllib.parse.urlparse(link).hostname or ""
+                    if hostname:
+                        source_str = f"\nSource: {hostname}"
+                except Exception:
+                    pass
+
+            snippet_text = ""
+            if snippet:
+                snippet_text = "\n" + snippet
+
+            entry = f"{idx}. [{title}]({link}){source_str}{snippet_text}"
+            web_snippets.append(entry)
+
+        content = (
+            f"A search for '{query}' found {len(web_snippets)} results:\n\n"
+            f"## Web Results\n"
+            + "\n\n".join(web_snippets)
+        )
+        return content
+    except Exception as e:
+        print(f"[search] Tavily request failed: {e}")
+        return f"Search failed for '{query}'. Please try a different query."
+
+
 def batch_search(queries: List[str], engines: List[str] = None) -> str:
     """
     Batch search with LLM-driven engine selection and fallback logic:
@@ -162,22 +217,26 @@ def batch_search(queries: List[str], engines: List[str] = None) -> str:
 
     results = []
     for q, engine in zip(queries, engines):
-        # Determine primary engine: LLM choice > auto-detect by language
-        if engine == "google":
-            use_google = True
-        elif engine == "bing":
-            use_google = False
+        # Determine primary engine: LLM choice > SEARCH_PROVIDER env > auto-detect
+        effective_engine = engine
+        if effective_engine is None and SEARCH_PROVIDER:
+            effective_engine = SEARCH_PROVIDER
+
+        if effective_engine == "tavily":
+            print(f'[search] Query: "{q[:60]}" -> Tavily ({"LLM:" + engine if engine else "env"})')
+            result = tavily_search(q)
+        elif effective_engine == "google" or effective_engine == "serper":
+            print(f'[search] Query: "{q[:60]}" -> Google/Serper ({"LLM:" + engine if engine else "env"})')
+            result = serper_search(q)
+        elif effective_engine == "bing" or effective_engine == "iqs":
+            print(f'[search] Query: "{q[:60]}" -> Bing/IQS ({"LLM:" + engine if engine else "env"})')
+            result = iqs_search(q)
         else:
             # Auto-detect: Chinese -> bing/IQS, English -> google/Serper
             use_google = not _contains_chinese(q)
-
-        engine_name = 'Google/Serper' if use_google else 'Bing/IQS'
-        source = f'LLM:{engine}' if engine else 'auto'
-        print(f'[search] Query: "{q[:60]}" -> {engine_name} ({source})')
-        if use_google:
-            result = serper_search(q)
-        else:
-            result = iqs_search(q)
+            engine_name = 'Google/Serper' if use_google else 'Bing/IQS'
+            print(f'[search] Query: "{q[:60]}" -> {engine_name} (auto)')
+            result = serper_search(q) if use_google else iqs_search(q)
 
         # Check if results are poor (empty or very short)
         if _is_poor_result(result):
