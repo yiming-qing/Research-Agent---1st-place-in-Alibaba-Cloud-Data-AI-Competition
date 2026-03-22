@@ -12,6 +12,7 @@ IQS_API_KEY = os.getenv("IQS_API_KEY", "")
 
 # Tavily search API
 TAVILY_API_KEY = os.getenv("TAVILY_API_KEY", "")
+_tavily_client: TavilyClient | None = TavilyClient(api_key=TAVILY_API_KEY) if TAVILY_API_KEY else None
 SEARCH_PROVIDER = os.getenv("SEARCH_PROVIDER", "")  # 'serper', 'iqs', 'tavily', or '' for auto
 IQS_BASE = "https://cloud-iqs.aliyuncs.com"
 IQS_TIMEOUT = 15
@@ -152,13 +153,12 @@ def _format_serper_results(query: str, data: dict) -> str:
 
 def tavily_search(query: str) -> str:
     """Search using Tavily API, returns formatted results matching existing style."""
-    if not TAVILY_API_KEY:
+    if not _tavily_client:
         print("[search] No Tavily API key configured, falling back to Serper")
         return serper_search(query)
 
     try:
-        client = TavilyClient(api_key=TAVILY_API_KEY)
-        response = client.search(
+        response = _tavily_client.search(
             query=query,
             max_results=10,
             search_depth="advanced",
@@ -203,7 +203,8 @@ def tavily_search(query: str) -> str:
 def batch_search(queries: List[str], engines: List[str] = None) -> str:
     """
     Batch search with LLM-driven engine selection and fallback logic:
-    - LLM can specify engine per query: 'google' (Serper) or 'bing' (IQS)
+    - LLM can specify engine per query: 'google'/'serper' (Serper), 'bing'/'iqs' (IQS), or 'tavily'
+    - SEARCH_PROVIDER env var overrides default when LLM does not specify an engine
     - If engines not provided, auto-select by query language
     - Poor results trigger cross-engine fallback
     """
@@ -222,13 +223,18 @@ def batch_search(queries: List[str], engines: List[str] = None) -> str:
         if effective_engine is None and SEARCH_PROVIDER:
             effective_engine = SEARCH_PROVIDER
 
+        # Default fallback direction for poor-result recovery
+        use_google = not _contains_chinese(q)
+
         if effective_engine == "tavily":
             print(f'[search] Query: "{q[:60]}" -> Tavily ({"LLM:" + engine if engine else "env"})')
             result = tavily_search(q)
-        elif effective_engine == "google" or effective_engine == "serper":
+        elif effective_engine in ("google", "serper"):
+            use_google = True
             print(f'[search] Query: "{q[:60]}" -> Google/Serper ({"LLM:" + engine if engine else "env"})')
             result = serper_search(q)
-        elif effective_engine == "bing" or effective_engine == "iqs":
+        elif effective_engine in ("bing", "iqs"):
+            use_google = False
             print(f'[search] Query: "{q[:60]}" -> Bing/IQS ({"LLM:" + engine if engine else "env"})')
             result = iqs_search(q)
         else:
@@ -240,8 +246,12 @@ def batch_search(queries: List[str], engines: List[str] = None) -> str:
 
         # Check if results are poor (empty or very short)
         if _is_poor_result(result):
-            # Try cross-engine fallback
-            if use_google:
+            if effective_engine == "tavily":
+                # Tavily-specific fallback: try Serper or IQS based on language
+                fallback_name = "Google/Serper" if use_google else "Bing/IQS"
+                print(f"[search] Poor Tavily results for '{q}', trying {fallback_name} fallback")
+                fallback = serper_search(q) if use_google else iqs_search(q)
+            elif use_google:
                 print(f"[search] Poor Google results for '{q}', trying Bing/IQS fallback")
                 fallback = iqs_search(q)
             else:
