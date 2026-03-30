@@ -5,6 +5,7 @@ import urllib.parse
 from typing import List
 
 import httpx
+from tavily import TavilyClient
 
 
 IQS_API_KEY = os.getenv("IQS_API_KEY", "")
@@ -19,6 +20,10 @@ SERPER_API_KEYS = [k.strip() for k in os.getenv(
 SERPER_BASE = "https://google.serper.dev/search"
 SERPER_TIMEOUT = 15
 _serper_key_index = 0
+
+# Tavily search API
+TAVILY_API_KEY = os.getenv("TAVILY_API_KEY", "")
+_tavily_client = TavilyClient(api_key=TAVILY_API_KEY) if TAVILY_API_KEY else None
 
 
 def _contains_chinese(text: str) -> bool:
@@ -104,6 +109,60 @@ def serper_search(query: str) -> str:
     return iqs_search(query)
 
 
+def tavily_search(query: str) -> str:
+    """Search using Tavily API, returns formatted results."""
+    if not _tavily_client:
+        print("[search] No Tavily API key configured")
+        return f"Search failed for '{query}'. Tavily API key not configured."
+
+    try:
+        response = _tavily_client.search(
+            query=query,
+            max_results=10,
+            search_depth="advanced",
+            include_raw_content=False,
+        )
+        return _format_tavily_results(query, response.get("results", []))
+    except Exception as e:
+        print(f"[search] Tavily request failed: {e}")
+        return f"Search failed for '{query}'. Please try a different query."
+
+
+def _format_tavily_results(query: str, results: list) -> str:
+    """Format Tavily search results in the same style as Serper/IQS results."""
+    if not results:
+        return f"No results found for '{query}'. Try with a more general query."
+
+    web_snippets = []
+    for idx, item in enumerate(results, 1):
+        title = item.get("title", "Untitled")
+        link = item.get("url", "")
+        snippet = item.get("content", "")
+
+        source_str = ""
+        if link:
+            try:
+                hostname = urllib.parse.urlparse(link).hostname or ""
+                if hostname:
+                    source_str = f"\nSource: {hostname}"
+            except Exception:
+                pass
+
+        snippet_text = ""
+        if snippet:
+            snippet_text = "\n" + snippet
+
+        entry = f"{idx}. [{title}]({link}){source_str}{snippet_text}"
+        web_snippets.append(entry)
+
+    content = (
+        f"A search for '{query}' found {len(web_snippets)} results:\n\n"
+        f"## Web Results\n"
+        + "\n\n".join(web_snippets)
+    )
+    return content
+
+
 def _format_serper_results(query: str, data: dict) -> str:
     """Format Serper JSON response into the same style as IQS results."""
     organic = data.get("organic", [])
@@ -148,9 +207,9 @@ def _format_serper_results(query: str, data: dict) -> str:
 def batch_search(queries: List[str], engines: List[str] = None) -> str:
     """
     Batch search with LLM-driven engine selection and fallback logic:
-    - LLM can specify engine per query: 'google' (Serper) or 'bing' (IQS)
+    - LLM can specify engine per query: 'google' (Serper), 'bing' (IQS), or 'tavily'
     - If engines not provided, auto-select by query language
-    - Poor results trigger cross-engine fallback
+    - Poor results trigger cross-engine fallback, with Tavily as last resort
     """
     if isinstance(queries, str):
         queries = [queries]
@@ -162,6 +221,20 @@ def batch_search(queries: List[str], engines: List[str] = None) -> str:
 
     results = []
     for q, engine in zip(queries, engines):
+        # Handle explicit Tavily engine selection
+        if engine == "tavily":
+            print(f'[search] Query: "{q[:60]}" -> Tavily (LLM:tavily)')
+            result = tavily_search(q)
+            if _is_poor_result(result):
+                # Fallback to auto-detect if Tavily gives poor results
+                print(f"[search] Poor Tavily results for '{q}', trying auto-detect fallback")
+                if not _contains_chinese(q):
+                    result = serper_search(q)
+                else:
+                    result = iqs_search(q)
+            results.append(result)
+            continue
+
         # Determine primary engine: LLM choice > auto-detect by language
         if engine == "google":
             use_google = True
@@ -199,6 +272,13 @@ def batch_search(queries: List[str], engines: List[str] = None) -> str:
                     retry_result = serper_search(simplified) if use_google else iqs_search(simplified)
                     if not _is_poor_result(retry_result):
                         result = retry_result
+
+                # Last resort: try Tavily if available and still poor
+                if _is_poor_result(result) and _tavily_client:
+                    print(f"[search] All engines poor for '{q}', trying Tavily as last resort")
+                    tavily_result = tavily_search(q)
+                    if not _is_poor_result(tavily_result):
+                        result = tavily_result
 
         results.append(result)
 
