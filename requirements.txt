@@ -9,3 +9,4 @@ tiktoken
 pydantic
 requests
 pyyaml
+tavily-python
