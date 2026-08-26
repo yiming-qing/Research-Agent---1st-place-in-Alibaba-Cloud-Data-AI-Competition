@@ -23,6 +23,7 @@ agent_loop.py :: react_agent(question)
 |   |   stop=["<tool_response>"], enable_thinking=True             |
 |   +-- 检测 <answer> -> 返回最终答案                              |
 |   +-- 检测 <tool_call> -> 解析并执行工具                         |
+|   |   +-- Trajectory Guard -> 语义判重/调用指纹/证据增量判断    |
 |   |   +-- search -> tools_search.py :: batch_search              |
 |   |   |   +-- Google/Serper API (英文/国际内容)                  |
 |   |   |   +-- 阿里 IQS API (中文内容)                            |
@@ -43,11 +44,14 @@ agent_loop.py :: react_agent(question)
 src/
 ├── agent.py            # FastAPI 入口，提供 POST / 和 POST /stream 接口
 ├── agent_loop.py       # ReAct Agent 核心循环（推理、工具调用、答案提取）
+├── trajectory_guard.py # 长链路轨迹检测、证据去重与分级恢复
+├── tool_types.py       # ToolResult / EvidenceItem 结构化工具协议
 ├── prompts.py          # System Prompt、User Prompt 模板、网页摘要 Prompt
 ├── tools_search.py     # 搜索工具（Google/Serper + 阿里 IQS 双引擎）
 ├── tools_visit.py      # 网页访问工具（Jina Reader + httpx + LLM 摘要）
 ├── eval.py             # 批量评测脚本（适配 question.jsonl）
 ├── test_eval.py        # 测试评测脚本（适配 test_data.jsonl）
+├── test_trajectory_guard.py # Trajectory Guard 离线单元测试
 ├── .env                # API 密钥配置
 ├── question.jsonl      # 第一阶段 100 道验证题
 ├── submit_results.jsonl# 参考答案
@@ -179,7 +183,7 @@ Extractor Prompt（`prompts.py` L64-78）由 `visit` 工具内部调用，使用
 | **Think 标签提醒** | 模型输出中缺少 `<think>` 标签（`round_idx > 0`） | 在下一轮工具结果前插入提醒："Use `<think>` tags to reason before every tool call or answer" | `agent_loop.py` L338, L384-386 |
 | **无动作提示（Nudge）** | 模型输出中既无 `<tool_call>` 也无 `<answer>` | 提示模型必须进行推理后调用工具或给出答案 | `agent_loop.py` L402-408 |
 
-这些动态 Prompt 构成了一个"行为护栏"系统：既防止模型过早收敛（早期拦截），又确保在异常情况下（超时、风控、格式错误）仍能产出合理答案。与 4.6 节的鲁棒性机制互补，4.6 节侧重机制概述，本节提供 Prompt 级别的实现细节。
+这些动态 Prompt 构成了一个"行为护栏"系统：既防止模型过早收敛（早期拦截），又确保在异常情况下（超时、风控、格式错误）仍能产出合理答案。与 4.7 节的鲁棒性机制互补，4.7 节侧重机制概述，本节提供 Prompt 级别的实现细节。
 
 ### 4.4 双引擎搜索策略
 
@@ -194,7 +198,26 @@ Extractor Prompt（`prompts.py` L64-78）由 `visit` 工具内部调用，使用
 - **httpx + BeautifulSoup**：Jina 失败时的降级方案，直接抓取并提取正文
 - **LLM 摘要**：使用 qwen-plus 对网页内容进行结构化摘要（rational/evidence/summary）
 
-### 4.6 鲁棒性机制
+### 4.6 Trajectory Guard：重复轨迹检测与恢复
+
+长链路 Agent 可能持续调用工具，却只是在改写近义 Query、访问相同页面或接收重复结果。`TrajectoryGuard` 作为请求级 Runtime 中间层，接入工具解析、执行与 observation 回注之间，同时融合三类信号：
+
+1. **Query / Observation Embedding**：使用 `text-embedding-v4` 计算当前检索意图、工具结果与最近窗口的余弦相似度；只比较同类跨轮文本，并对标准化文本做请求内 LRU 缓存。
+2. **Tool-call Fingerprint**：对工具名和参数做 Unicode、Query、引擎及 URL 规范化后生成 SHA-256 指纹；URL 会移除 fragment、`utm_*` 等跟踪参数，并分别维护完整指纹与忽略路由参数的 scope 指纹。
+3. **No-new-evidence Counter**：search 命中被标记为 `lead`，网页 Extractor 的 `evidence` 被标记为 `verified`；Evidence Bank 通过文本哈希和 embedding 相似度两级去重，只有新增有效证据才能清零计数。
+
+Guard 不使用“调用超过 N 次”作为主要判断。当连续无新证据且语义轨迹或工具指纹重复时，按级别执行：
+
+| 等级 | Runtime 动作 |
+|------|--------------|
+| L1 | 拦截重复调用，要求围绕未解决约束改写 Query |
+| L2 | 强制 Google/Serper 与阿里 IQS 跨引擎切换；visit 改用不同域名来源 |
+| L3 | 注入进度审计，重新规划最小未解决子任务 |
+| L4 | 多次恢复失败后基于去重 Evidence Ledger 强制收敛 |
+
+所有判定会输出包含 `query_similarity`、`observation_similarity`、fingerprint、新证据数、连续空转数及 recovery action 的 JSON 日志。Embedding 服务异常时自动降级为 fingerprint + evidence counter，不影响 Agent 主流程。
+
+### 4.7 鲁棒性机制
 
 - **超时保护**：9 分钟超时（为 10 分钟评测限制留 1 分钟缓冲），超时后强制生成答案
 - **Token 上限保护**：上下文超过 500K token 时强制生成答案
@@ -202,7 +225,7 @@ Extractor Prompt（`prompts.py` L64-78）由 `visit` 工具内部调用，使用
 - **内容安全过滤处理**：遇到风控拦截时自动换角度重试，最多 2 次后强制回答
 - **答案归一化**：去除冗余前缀、引号包裹、多余标点
 
-### 4.7 答案语言与格式
+### 4.8 答案语言与格式
 
 - 默认与问题语言一致（中文问题 → 中文答案，英文问题 → 英文答案）
 - 外国专有名词使用最权威的标准译名（如"海尔-波普彗星"而非"Hale-Bopp"）
@@ -226,6 +249,14 @@ pip install -r requirements.txt
 | `SERPER_API_KEYS` | Google Serper API Key（逗号分隔，支持多 Key 轮换） |
 | `JINA_API_KEYS` | Jina Reader API Key（可选） |
 | `AGENT_MODEL` | 主推理模型，默认 `qwen3.5-plus` |
+| `EMBEDDING_MODEL` | 轨迹与证据向量模型，默认 `text-embedding-v4` |
+| `TRAJECTORY_GUARD_ENABLED` | 是否启用 Trajectory Guard，默认 `1` |
+| `TRAJECTORY_WINDOW_SIZE` | 参与轨迹比较的最近轮数，默认 `5` |
+| `QUERY_SIMILARITY_THRESHOLD` | Query 重复阈值，默认 `0.92` |
+| `OBSERVATION_SIMILARITY_THRESHOLD` | Observation 重复阈值，默认 `0.94` |
+| `EVIDENCE_SIMILARITY_THRESHOLD` | Evidence 语义去重阈值，默认 `0.93` |
+| `NO_NEW_EVIDENCE_THRESHOLD` | 开始干预的连续无新证据轮数，默认 `2` |
+| `FORCE_CONVERGE_THRESHOLD` | 允许强制收敛的连续无新证据轮数，默认 `5` |
 
 ### 5.3 模型使用
 
@@ -233,6 +264,7 @@ pip install -r requirements.txt
 |------|------|------|
 | `qwen3.5-plus` | 主推理模型 | ReAct 循环中的推理与决策 |
 | `qwen-plus` | 网页摘要模型 | 网页内容结构化摘要提取 |
+| `text-embedding-v4` | 轨迹检测模型 | Query、Observation 和 Evidence 向量化 |
 
 所有模型均通过阿里云百炼 DashScope OpenAI 兼容接口调用，未进行任何微调。
 
@@ -245,6 +277,9 @@ pip install -r requirements.txt
 | TIMEOUT_SECONDS | 540 | agent_loop.py | 超时时间（9 分钟） |
 | MAX_TOKENS_ESTIMATE | 500000 | agent_loop.py | token 上限 |
 | MAX_TOOL_RESULT_CHARS | 15000 | agent_loop.py | 单个工具结果最大字符数 |
+| TRAJECTORY_WINDOW_SIZE | 5 | trajectory_guard.py | 轨迹滑动窗口大小 |
+| NO_NEW_EVIDENCE_THRESHOLD | 2 | trajectory_guard.py | 连续空转干预阈值 |
+| FORCE_CONVERGE_THRESHOLD | 5 | trajectory_guard.py | 强制收敛阈值 |
 | temperature | 0.6 | agent_loop.py | LLM 生成温度 |
 
 ## 七、复现步骤
@@ -281,6 +316,9 @@ python3 eval.py 0 10 my_results.jsonl
 
 # 评测测试集（test_data.jsonl），运行全部
 python3 test_eval.py
+
+# 离线验证指纹、证据去重与恢复状态机（不调用外部 API）
+python3 -m unittest test_trajectory_guard -v
 ```
 
 ### 7.4 部署为 EAS 服务

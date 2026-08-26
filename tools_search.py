@@ -6,6 +6,8 @@ from typing import List
 
 import httpx
 
+from tool_types import EvidenceItem, ToolResult
+
 
 IQS_API_KEY = os.getenv("IQS_API_KEY", "")
 IQS_BASE = "https://cloud-iqs.aliyuncs.com"
@@ -42,8 +44,8 @@ def _simplify_query(query: str) -> str:
     return simplified if simplified != query else query
 
 
-def iqs_search(query: str, retries: int = 3) -> str:
-    """Single query using IQS GenericSearch API, returns formatted results."""
+def _iqs_search_result(query: str, retries: int = 3) -> ToolResult:
+    """Single IQS query with prompt content and structured evidence metadata."""
     headers = {"X-API-Key": IQS_API_KEY}
     params = {
         "query": query,
@@ -60,21 +62,44 @@ def iqs_search(query: str, retries: int = 3) -> str:
             )
             if resp.status_code == 200:
                 data = resp.json()
-                return _format_search_results(query, data.get("pageItems", []))
+                page_items = data.get("pageItems", [])
+                return ToolResult(
+                    content=_format_search_results(query, page_items),
+                    evidence_items=_iqs_evidence_items(page_items),
+                    metadata={"query": query, "engine": "bing", "provider": "iqs"},
+                    success=bool(page_items),
+                )
             else:
                 print(f"[search] IQS error {resp.status_code}: {resp.text[:200]}")
         except Exception as e:
             print(f"[search] Attempt {attempt + 1} failed: {e}")
 
-    return f"Search failed for '{query}'. Please try a different query."
+    return ToolResult(
+        content=f"Search failed for '{query}'. Please try a different query.",
+        metadata={"query": query, "engine": "bing", "provider": "iqs"},
+        success=False,
+    )
 
 
-def serper_search(query: str) -> str:
-    """Search using Serper (Google) API with key rotation and IQS fallback."""
+def iqs_search(query: str, retries: int = 3) -> str:
+    """Compatibility API returning IQS results as prompt-facing text."""
+    return _iqs_search_result(query, retries=retries).content
+
+
+def _serper_search_result(query: str, *, allow_iqs_fallback: bool = True) -> ToolResult:
+    """Search Serper and optionally preserve the historical IQS fallback."""
     global _serper_key_index
     if not SERPER_API_KEYS:
-        print("[search] No Serper API keys configured, falling back to IQS")
-        return iqs_search(query)
+        if allow_iqs_fallback:
+            print("[search] No Serper API keys configured, falling back to IQS")
+            result = _iqs_search_result(query)
+            result.metadata["fallback_from"] = "google"
+            return result
+        return ToolResult(
+            content=f"Search failed for '{query}'. No Serper API key is configured.",
+            metadata={"query": query, "engine": "google", "provider": "serper"},
+            success=False,
+        )
 
     tried = 0
     while tried < len(SERPER_API_KEYS):
@@ -85,7 +110,17 @@ def serper_search(query: str) -> str:
             resp = httpx.post(SERPER_BASE, headers=headers, json=payload, timeout=SERPER_TIMEOUT)
             if resp.status_code == 200:
                 data = resp.json()
-                return _format_serper_results(query, data)
+                organic = data.get("organic", [])
+                return ToolResult(
+                    content=_format_serper_results(query, data),
+                    evidence_items=_serper_evidence_items(organic),
+                    metadata={
+                        "query": query,
+                        "engine": "google",
+                        "provider": "serper",
+                    },
+                    success=bool(organic),
+                )
             elif resp.status_code in (400, 403, 429):
                 # Key exhausted / no credits, rotate to next
                 print(f"[search] Serper key {_serper_key_index} exhausted (HTTP {resp.status_code}), rotating")
@@ -99,9 +134,59 @@ def serper_search(query: str) -> str:
             print(f"[search] Serper request failed: {e}")
             break
 
-    # All keys exhausted or error, fallback to IQS
-    print("[search] All Serper keys exhausted or failed, falling back to IQS")
-    return iqs_search(query)
+    if allow_iqs_fallback:
+        print("[search] All Serper keys exhausted or failed, falling back to IQS")
+        result = _iqs_search_result(query)
+        result.metadata["fallback_from"] = "google"
+        return result
+    return ToolResult(
+        content=f"Search failed for '{query}'. Please try a different query.",
+        metadata={"query": query, "engine": "google", "provider": "serper"},
+        success=False,
+    )
+
+
+def serper_search(query: str) -> str:
+    """Compatibility API returning Serper results with IQS fallback as text."""
+    return _serper_search_result(query, allow_iqs_fallback=True).content
+
+
+def _serper_evidence_items(organic: list) -> list[EvidenceItem]:
+    evidence = []
+    for item in organic:
+        title = str(item.get("title", "")).strip()
+        snippet = str(item.get("snippet", "")).strip()
+        text = "\n".join(part for part in (title, snippet) if part)
+        if text:
+            evidence.append(
+                EvidenceItem(
+                    text=text,
+                    source_url=str(item.get("link", "")),
+                    kind="lead",
+                    quality=0.45 if snippet else 0.3,
+                    metadata={"provider": "serper"},
+                )
+            )
+    return evidence
+
+
+def _iqs_evidence_items(page_items: list) -> list[EvidenceItem]:
+    evidence = []
+    for item in page_items:
+        title = str(item.get("title", "")).strip()
+        snippet = str(item.get("snippet") or item.get("htmlSnippet") or "").strip()
+        text = "\n".join(part for part in (title, snippet) if part)
+        if text:
+            evidence.append(
+                EvidenceItem(
+                    text=text,
+                    source_url=str(item.get("link", "")),
+                    kind="lead",
+                    quality=0.45 if snippet else 0.3,
+                    metadata={"provider": "iqs"},
+                )
+            )
+    return evidence
 
 
 def _format_serper_results(query: str, data: dict) -> str:
@@ -145,7 +230,7 @@ def _format_serper_results(query: str, data: dict) -> str:
     return content
 
 
-def batch_search(queries: List[str], engines: List[str] = None) -> str:
+def batch_search_result(queries: List[str], engines: List[str] = None) -> ToolResult:
     """
     Batch search with LLM-driven engine selection and fallback logic:
     - LLM can specify engine per query: 'google' (Serper) or 'bing' (IQS)
@@ -155,13 +240,18 @@ def batch_search(queries: List[str], engines: List[str] = None) -> str:
     if isinstance(queries, str):
         queries = [queries]
     if engines is None:
-        engines = [None] * len(queries)
+        normalized_engines = [None] * len(queries)
+    elif isinstance(engines, str):
+        normalized_engines = [engines]
+    else:
+        normalized_engines = list(engines)
     # Pad engines list if shorter than queries
-    while len(engines) < len(queries):
-        engines.append(None)
+    while len(normalized_engines) < len(queries):
+        normalized_engines.append(None)
 
     results = []
-    for q, engine in zip(queries, engines):
+    query_runs = []
+    for q, engine in zip(queries, normalized_engines):
         # Determine primary engine: LLM choice > auto-detect by language
         if engine == "google":
             use_google = True
@@ -175,34 +265,67 @@ def batch_search(queries: List[str], engines: List[str] = None) -> str:
         source = f'LLM:{engine}' if engine else 'auto'
         print(f'[search] Query: "{q[:60]}" -> {engine_name} ({source})')
         if use_google:
-            result = serper_search(q)
+            result = _serper_search_result(q, allow_iqs_fallback=False)
         else:
-            result = iqs_search(q)
+            result = _iqs_search_result(q)
+
+        attempted_engines = ["google" if use_google else "bing"]
 
         # Check if results are poor (empty or very short)
-        if _is_poor_result(result):
+        if _is_poor_result(result.content):
             # Try cross-engine fallback
             if use_google:
                 print(f"[search] Poor Google results for '{q}', trying Bing/IQS fallback")
-                fallback = iqs_search(q)
+                fallback = _iqs_search_result(q)
+                attempted_engines.append("bing")
             else:
                 print(f"[search] Poor Bing/IQS results for '{q}', trying Google fallback")
-                fallback = serper_search(q)
+                fallback = _serper_search_result(q, allow_iqs_fallback=False)
+                attempted_engines.append("google")
 
-            if not _is_poor_result(fallback):
+            if not _is_poor_result(fallback.content):
                 result = fallback
             else:
                 # Both engines failed, try simplified query
                 simplified = _simplify_query(q)
                 if simplified != q:
                     print(f"[search] Both engines poor for '{q}', retrying simplified: '{simplified}'")
-                    retry_result = serper_search(simplified) if use_google else iqs_search(simplified)
-                    if not _is_poor_result(retry_result):
+                    retry_result = (
+                        _serper_search_result(simplified, allow_iqs_fallback=False)
+                        if use_google
+                        else _iqs_search_result(simplified)
+                    )
+                    attempted_engines.append(
+                        "google:simplified" if use_google else "bing:simplified"
+                    )
+                    if not _is_poor_result(retry_result.content):
                         result = retry_result
 
         results.append(result)
+        query_runs.append(
+            {
+                "query": q,
+                "requested_engine": engine or "auto",
+                "attempted_engines": attempted_engines,
+                "selected_engine": result.metadata.get("engine"),
+                "provider": result.metadata.get("provider"),
+                "success": result.success,
+            }
+        )
 
-    return "\n=======\n".join(results)
+    return ToolResult(
+        content="\n=======\n".join(result.content for result in results),
+        evidence_items=[
+            item for result in results for item in result.evidence_items
+        ],
+        metadata={"type": "search", "queries": query_runs},
+        success=any(result.success for result in results),
+    )
+
+
+def batch_search(queries: List[str], engines: List[str] = None) -> str:
+    """Compatibility API returning batch search results as text."""
+    return batch_search_result(queries, engines=engines).content
 
 
 def _is_poor_result(result: str) -> bool:

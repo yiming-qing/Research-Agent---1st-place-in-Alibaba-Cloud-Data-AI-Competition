@@ -1,6 +1,8 @@
 import asyncio
 import json
 import os
+import re
+from dataclasses import dataclass
 from typing import List, Union
 
 import httpx
@@ -8,6 +10,7 @@ from bs4 import BeautifulSoup
 from openai import AsyncOpenAI
 
 from prompts import EXTRACTOR_PROMPT
+from tool_types import EvidenceItem, ToolResult
 
 
 DASHSCOPE_API_KEY = os.getenv("DASHSCOPE_API_KEY", "")
@@ -29,6 +32,24 @@ _summary_client = AsyncOpenAI(
     base_url="https://dashscope.aliyuncs.com/compatible-mode/v1",
     api_key=DASHSCOPE_API_KEY,
 )
+
+
+@dataclass(slots=True)
+class ExtractionResult:
+    rational: str = ""
+    evidence: str = ""
+    summary: str = ""
+    raw: str = ""
+    parsed: bool = False
+
+    def render(self) -> str:
+        if self.parsed:
+            return (
+                f"Rational:\n{self.rational}\n\n"
+                f"Evidence in page:\n{self.evidence}\n\n"
+                f"Summary:\n{self.summary}"
+            )
+        return f"Extracted content:\n{self.raw}"
 
 
 async def fetch_page_jina(url: str) -> str:
@@ -123,8 +144,42 @@ def extract_main_text(html: str) -> str:
     return text
 
 
-async def summarize_content(content: str, goal: str, max_retries: int = 2) -> str:
-    """Use LLM to extract relevant information from webpage content."""
+def _parse_extraction(raw: str) -> ExtractionResult:
+    raw_clean = raw.strip()
+    if raw_clean.startswith("```"):
+        fenced_parts = raw_clean.split("```")
+        raw_clean = fenced_parts[1] if len(fenced_parts) > 1 else raw_clean
+        if raw_clean.startswith("json"):
+            raw_clean = raw_clean[4:]
+        raw_clean = raw_clean.strip()
+
+    candidates = [raw_clean]
+    left = raw_clean.find("{")
+    right = raw_clean.rfind("}")
+    if left != -1 and right != -1 and left < right:
+        candidates.append(raw_clean[left : right + 1])
+
+    for candidate in candidates:
+        try:
+            data = json.loads(candidate)
+            if not isinstance(data, dict):
+                continue
+            return ExtractionResult(
+                rational=str(data.get("rational", "")).strip(),
+                evidence=str(data.get("evidence", "")).strip(),
+                summary=str(data.get("summary", "")).strip(),
+                raw=raw,
+                parsed=True,
+            )
+        except json.JSONDecodeError:
+            continue
+    return ExtractionResult(raw=raw, parsed=False)
+
+
+async def summarize_content_result(
+    content: str, goal: str, max_retries: int = 2
+) -> ExtractionResult:
+    """Use the LLM extractor and retain rational/evidence/summary fields."""
     content = content[:WEBCONTENT_MAXLENGTH]
 
     messages = [
@@ -151,41 +206,48 @@ async def summarize_content(content: str, goal: str, max_retries: int = 2) -> st
                 )
                 continue
 
-            # Try to parse as JSON
-            raw_clean = raw.strip()
-            if raw_clean.startswith("```"):
-                raw_clean = raw_clean.split("```")[1]
-                if raw_clean.startswith("json"):
-                    raw_clean = raw_clean[4:]
-                raw_clean = raw_clean.strip()
-
-            try:
-                data = json.loads(raw_clean)
-                evidence = data.get("evidence", "")
-                summary = data.get("summary", "")
-                return f"Evidence in page:\n{evidence}\n\nSummary:\n{summary}"
-            except json.JSONDecodeError:
-                # Extract JSON from string
-                left = raw_clean.find("{")
-                right = raw_clean.rfind("}")
-                if left != -1 and right != -1 and left < right:
-                    try:
-                        data = json.loads(raw_clean[left : right + 1])
-                        evidence = data.get("evidence", "")
-                        summary = data.get("summary", "")
-                        return f"Evidence in page:\n{evidence}\n\nSummary:\n{summary}"
-                    except json.JSONDecodeError:
-                        pass
-                # Return raw content if JSON parsing fails
-                return f"Extracted content:\n{raw}"
+            return _parse_extraction(raw)
 
         except Exception as e:
             print(f"[visit] Summary attempt {attempt + 1} failed: {e}")
 
-    return "The webpage content could not be processed."
+    return ExtractionResult(
+        raw="The webpage content could not be processed.", parsed=False
+    )
 
 
-async def visit_page(url: str, goal: str) -> str:
+async def summarize_content(content: str, goal: str, max_retries: int = 2) -> str:
+    """Compatibility API returning the extractor output as text."""
+    result = await summarize_content_result(content, goal, max_retries=max_retries)
+    return result.render()
+
+
+def _evidence_items_from_extraction(
+    extraction: ExtractionResult, url: str
+) -> list[EvidenceItem]:
+    evidence_text = extraction.evidence if extraction.parsed else extraction.raw
+    if not evidence_text or evidence_text.startswith("The webpage content could not"):
+        return []
+    chunks = [
+        chunk.strip()
+        for chunk in re.split(r"\n\s*\n|(?m)^[-*]\s+", evidence_text)
+        if len(chunk.strip()) >= 20
+    ]
+    if not chunks and len(evidence_text.strip()) >= 20:
+        chunks = [evidence_text.strip()]
+    return [
+        EvidenceItem(
+            text=chunk,
+            source_url=url,
+            kind="verified",
+            quality=0.9 if extraction.parsed else 0.5,
+            metadata={"extractor_parsed": extraction.parsed},
+        )
+        for chunk in chunks
+    ]
+
+
+async def visit_page_result(url: str, goal: str) -> ToolResult:
     """Visit a single webpage and return extracted information.
     Tries Jina Reader API first, falls back to httpx + BeautifulSoup."""
     # Try Jina Reader API first (if enabled)
@@ -195,39 +257,91 @@ async def visit_page(url: str, goal: str) -> str:
         # Jina disabled or failed, fall back to httpx + BeautifulSoup
         html = await fetch_page(url)
         if html.startswith("[visit]"):
-            return (
-                f"The useful information in {url} for user goal {goal} as follows:\n\n"
-                f"Evidence in page:\n{html}\n\n"
-                f"Summary:\nThe webpage content could not be accessed.\n"
+            return ToolResult(
+                content=(
+                    f"The useful information in {url} for user goal {goal} as follows:\n\n"
+                    f"Evidence in page:\n{html}\n\n"
+                    f"Summary:\nThe webpage content could not be accessed.\n"
+                ),
+                metadata={"type": "visit", "url": url, "goal": goal},
+                success=False,
             )
         text = extract_main_text(html)
 
     if not text or len(text) < 20:
-        return (
-            f"The useful information in {url} for user goal {goal} as follows:\n\n"
-            f"Evidence in page:\nEmpty or very short content.\n\n"
-            f"Summary:\nThe webpage had no extractable content.\n"
+        return ToolResult(
+            content=(
+                f"The useful information in {url} for user goal {goal} as follows:\n\n"
+                f"Evidence in page:\nEmpty or very short content.\n\n"
+                f"Summary:\nThe webpage had no extractable content.\n"
+            ),
+            metadata={"type": "visit", "url": url, "goal": goal},
+            success=False,
         )
 
-    summary = await summarize_content(text, goal)
-    return (
-        f"The useful information in {url} for user goal {goal} as follows:\n\n"
-        f"{summary}\n"
+    extraction = await summarize_content_result(text, goal)
+    evidence_items = _evidence_items_from_extraction(extraction, url)
+    return ToolResult(
+        content=(
+            f"The useful information in {url} for user goal {goal} as follows:\n\n"
+            f"{extraction.render()}\n"
+        ),
+        evidence_items=evidence_items,
+        metadata={
+            "type": "visit",
+            "url": url,
+            "goal": goal,
+            "extractor": {
+                "rational": extraction.rational,
+                "evidence": extraction.evidence,
+                "summary": extraction.summary,
+                "parsed": extraction.parsed,
+            },
+        },
+        success=bool(evidence_items),
     )
 
 
-async def visit_pages(urls: Union[str, List[str]], goal: str) -> str:
+async def visit_page(url: str, goal: str) -> str:
+    """Compatibility API returning a single visited page as text."""
+    return (await visit_page_result(url, goal)).content
+
+
+async def visit_pages_result(urls: Union[str, List[str]], goal: str) -> ToolResult:
     """Visit one or more webpages concurrently and return combined results."""
     if isinstance(urls, str):
         urls = [urls]
 
-    async def _safe_visit(url: str) -> str:
+    async def _safe_visit(url: str) -> ToolResult:
         try:
-            return await asyncio.wait_for(visit_page(url, goal), timeout=120)
+            return await asyncio.wait_for(visit_page_result(url, goal), timeout=120)
         except asyncio.TimeoutError:
-            return f"Error fetching {url}: visit timed out after 120s"
+            return ToolResult(
+                content=f"Error fetching {url}: visit timed out after 120s",
+                metadata={"type": "visit", "url": url, "goal": goal},
+                success=False,
+            )
         except Exception as e:
-            return f"Error fetching {url}: {str(e)}"
+            return ToolResult(
+                content=f"Error fetching {url}: {str(e)}",
+                metadata={"type": "visit", "url": url, "goal": goal},
+                success=False,
+            )
 
     results = await asyncio.gather(*[_safe_visit(url) for url in urls])
-    return "\n=======\n".join(results)
+    return ToolResult(
+        content="\n=======\n".join(result.content for result in results),
+        evidence_items=[
+            item for result in results for item in result.evidence_items
+        ],
+        metadata={
+            "type": "visit",
+            "pages": [result.metadata for result in results],
+        },
+        success=any(result.success for result in results),
+    )
+
+
+async def visit_pages(urls: Union[str, List[str]], goal: str) -> str:
+    """Compatibility API returning visited pages as prompt-facing text."""
+    return (await visit_pages_result(urls, goal)).content

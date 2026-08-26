@@ -10,8 +10,10 @@ import tiktoken
 from openai import AsyncOpenAI
 
 from prompts import SYSTEM_PROMPT, USER_PROMPT_TEMPLATE
-from tools_search import batch_search
-from tools_visit import visit_pages
+from tool_types import ToolResult
+from tools_search import batch_search_result
+from tools_visit import visit_pages_result
+from trajectory_guard import GuardDecision, TrajectoryGuard
 
 
 DASHSCOPE_API_KEY = os.getenv("DASHSCOPE_API_KEY", "")
@@ -73,6 +75,11 @@ def _truncate_tool_result(result: str) -> str:
     if len(result) > MAX_TOOL_RESULT_CHARS:
         return result[:MAX_TOOL_RESULT_CHARS] + "\n\n[... result truncated due to length ...]"
     return result
+
+
+def _truncate_structured_tool_result(result: ToolResult) -> ToolResult:
+    """Truncate only prompt-facing content while retaining evidence metadata."""
+    return result.with_content(_truncate_tool_result(result.content))
 
 
 def _normalize_answer(answer: str) -> str:
@@ -197,14 +204,21 @@ async def _async_sleep(seconds: float):
     await asyncio.sleep(seconds)
 
 
-async def _force_answer(messages: list) -> str:
+async def _force_answer(messages: list, evidence_summary: str = "") -> str:
     """Force the LLM to generate a final answer based on gathered info."""
+    evidence_block = ""
+    if evidence_summary:
+        evidence_block = (
+            "\nTrajectory Guard evidence ledger (deduplicated):\n"
+            f"{evidence_summary}\n"
+        )
     force_msg = (
         "You have reached the limit. Based on ALL information gathered, provide your final answer.\n"
         "IMPORTANT: Use <think> tags to:\n"
         "1. Re-read the original question\n"
         "2. List ALL constraints from the question\n"
         "3. Choose the candidate that best satisfies ALL constraints\n"
+        f"{evidence_block}"
         "Then answer:\n<think>your final reasoning</think>\n<answer>your answer</answer>"
     )
     messages.append({"role": "user", "content": force_msg})
@@ -226,8 +240,8 @@ async def _force_answer(messages: list) -> str:
     return content
 
 
-async def _execute_tool(tool_name: str, tool_args: dict) -> str:
-    """Execute a tool call and return the result string."""
+async def _execute_tool(tool_name: str, tool_args: dict) -> ToolResult:
+    """Execute a tool call and retain prompt content plus evidence metadata."""
     try:
         if tool_name == "search":
             queries = tool_args.get("query", [])
@@ -236,17 +250,23 @@ async def _execute_tool(tool_name: str, tool_args: dict) -> str:
             engines = tool_args.get("engine", None)
             if isinstance(engines, str):
                 engines = [engines]
-            result = batch_search(queries, engines=engines)
-            return _truncate_tool_result(result)
+            result = batch_search_result(queries, engines=engines)
+            return _truncate_structured_tool_result(result)
         elif tool_name == "visit":
             urls = tool_args.get("url", [])
             goal = tool_args.get("goal", "Extract relevant information")
-            result = await visit_pages(urls, goal)
-            return _truncate_tool_result(result)
+            result = await visit_pages_result(urls, goal)
+            return _truncate_structured_tool_result(result)
         else:
-            return f"Error: Unknown tool '{tool_name}'"
+            return ToolResult(
+                content=f"Error: Unknown tool '{tool_name}'", success=False
+            )
     except Exception as e:
-        return f"Error executing tool '{tool_name}': {str(e)}"
+        return ToolResult(
+            content=f"Error executing tool '{tool_name}': {str(e)}",
+            metadata={"tool": tool_name, "arguments": tool_args},
+            success=False,
+        )
 
 
 async def react_agent(question: str) -> str:
@@ -267,13 +287,16 @@ async def react_agent(question: str) -> str:
     start_time = time.time()
     early_answer_blocked = False  # only block early answer once
     content_filter_count = 0  # track consecutive content filter hits
+    trajectory_guard = TrajectoryGuard(question)
 
     for round_idx in range(MAX_ROUNDS):
         # Timeout check
         elapsed = time.time() - start_time
         if elapsed > TIMEOUT_SECONDS:
             print(f"[agent] Timeout after {elapsed:.0f}s at round {round_idx + 1}")
-            return await _force_answer(messages)
+            return await _force_answer(
+                messages, evidence_summary=trajectory_guard.evidence_summary()
+            )
 
         # Call LLM
         current_tokens = _estimate_tokens(messages)
@@ -377,18 +400,87 @@ async def react_agent(question: str) -> str:
                 tool_data = json5.loads(tool_call_str)
                 tool_name = tool_data.get("name", "")
                 tool_args = tool_data.get("arguments", {})
+                if not isinstance(tool_args, dict):
+                    raise ValueError('Tool "arguments" must be a JSON object')
                 print(f"[agent] Calling tool: {tool_name}")
 
-                result = await _execute_tool(tool_name, tool_args)
+                try:
+                    pre_decision = await trajectory_guard.before_tool(
+                        round_idx, tool_name, tool_args
+                    )
+                except Exception as guard_error:
+                    # The guard is a reliability layer and must fail open if its
+                    # own normalization or embedding path encounters an error.
+                    print(f"[agent] Trajectory Guard pre-check failed: {guard_error}")
+                    pre_decision = GuardDecision(tool_args=tool_args)
+                tool_args = pre_decision.tool_args
 
-                prefix = ""
+                if pre_decision.force_converge:
+                    if pre_decision.guard_message:
+                        messages.append(
+                            {"role": "user", "content": pre_decision.guard_message}
+                        )
+                    print(
+                        f"[agent] Trajectory Guard forced convergence at round {round_idx + 1}"
+                    )
+                    return await _force_answer(
+                        messages,
+                        evidence_summary=trajectory_guard.evidence_summary(),
+                    )
+
+                if pre_decision.block_execution:
+                    messages.append(
+                        {"role": "user", "content": pre_decision.guard_message}
+                    )
+                    print(
+                        f"[agent] Trajectory Guard blocked repeated {tool_name} call "
+                        f"at round {round_idx + 1}: {pre_decision.action}"
+                    )
+                    continue
+
+                result = await _execute_tool(tool_name, tool_args)
+                try:
+                    post_decision = await trajectory_guard.after_tool(
+                        round_idx,
+                        tool_name,
+                        tool_args,
+                        result,
+                        context=pre_decision.context,
+                    )
+                except Exception as guard_error:
+                    print(f"[agent] Trajectory Guard post-check failed: {guard_error}")
+                    post_decision = GuardDecision(tool_args=tool_args)
+
+                notices = []
                 if think_reminder:
-                    prefix = "Reminder: Use <think> tags to reason before every tool call or answer.\n\n"
+                    notices.append(
+                        "Reminder: Use <think> tags to reason before every tool call or answer."
+                    )
+                if pre_decision.guard_message:
+                    notices.append(pre_decision.guard_message)
+                if post_decision.guard_message:
+                    notices.append(post_decision.guard_message)
+
+                suffix = ""
+                if notices:
+                    suffix = "\n\n" + "\n\n".join(notices)
 
                 messages.append({
                     "role": "user",
-                    "content": f"{prefix}<tool_response>\n{result}\n</tool_response>",
+                    "content": (
+                        f"<tool_response>\n{result.content}\n</tool_response>{suffix}"
+                    ),
                 })
+
+                if post_decision.force_converge:
+                    print(
+                        f"[agent] Trajectory Guard forced convergence after tool "
+                        f"at round {round_idx + 1}"
+                    )
+                    return await _force_answer(
+                        messages,
+                        evidence_summary=trajectory_guard.evidence_summary(),
+                    )
             except Exception as e:
                 error_msg = (
                     f'Error: Tool call is not valid JSON. '
@@ -410,8 +502,12 @@ async def react_agent(question: str) -> str:
         # Token limit check
         if _estimate_tokens(messages) > MAX_TOKENS_ESTIMATE:
             print(f"[agent] Token limit reached at round {round_idx + 1}")
-            return await _force_answer(messages)
+            return await _force_answer(
+                messages, evidence_summary=trajectory_guard.evidence_summary()
+            )
 
     # Exhausted all rounds
     print(f"[agent] Max rounds ({MAX_ROUNDS}) exhausted")
-    return await _force_answer(messages)
+    return await _force_answer(
+        messages, evidence_summary=trajectory_guard.evidence_summary()
+    )
