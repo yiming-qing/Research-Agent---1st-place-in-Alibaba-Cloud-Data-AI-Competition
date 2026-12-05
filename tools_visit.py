@@ -28,6 +28,9 @@ JINA_BASE = "https://r.jina.ai/"
 JINA_TIMEOUT = 30
 _jina_key_index = 0
 
+MONID_BASE = "https://api.monid.ai"
+MONID_TIMEOUT = 30
+
 _summary_client = AsyncOpenAI(
     base_url="https://dashscope.aliyuncs.com/compatible-mode/v1",
     api_key=DASHSCOPE_API_KEY,
@@ -54,6 +57,14 @@ class ExtractionResult:
 
 async def fetch_page_jina(url: str) -> str:
     """Fetch webpage as clean markdown via Jina Reader API with key rotation."""
+    if key := os.getenv("MONID_API_KEY"):
+        try:
+            return await asyncio.wait_for(_fetch_page_monid(url, key), MONID_TIMEOUT)
+        except asyncio.TimeoutError:
+            return f"[visit] Monid fetch timed out for {url}"
+        except (httpx.HTTPError, ValueError, KeyError, TypeError) as e:
+            return f"[visit] Monid fetch failed: {e}"
+
     global _jina_key_index
     if not JINA_API_KEYS:
         return "[visit] No Jina API keys configured"
@@ -88,6 +99,44 @@ async def fetch_page_jina(url: str) -> str:
             return f"[visit] Jina fetch failed: {str(e)}"
 
     return "[visit] All Jina API keys exhausted (rate limited)"
+
+
+async def _fetch_page_monid(url: str, key: str) -> str:
+    headers = {"Authorization": f"Bearer {key}"}
+    payload = {
+        "provider": "tinyfish",
+        "endpoint": "/free/fetch",
+        "input": {"body": {"urls": [url], "format": "markdown", "ttl": 0}},
+    }
+    async with httpx.AsyncClient(timeout=MONID_TIMEOUT) as client:
+        resp = await client.post(
+            f"{MONID_BASE}/v1/run",
+            headers={**headers, "Content-Type": "application/json; charset=utf-8"},
+            content=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
+        )
+        resp.raise_for_status()
+        run = resp.json()
+        if resp.status_code == 202:
+            poll_url = f"{MONID_BASE}/v1/runs/{run['runId']}"
+            while True:
+                await asyncio.sleep(2)
+                resp = await client.get(poll_url, headers=headers)
+                resp.raise_for_status()
+                run = resp.json()
+                if run.get("status") in (
+                    "COMPLETED", "FAILED", "TIMED_OUT", "STOPPED", "BLOCKED",
+                ):
+                    break
+
+    if run.get("status") not in (None, "COMPLETED"):
+        return f"[visit] Monid run {run['status']}"
+    status = (run.get("providerResponse") or {}).get("httpStatus", 200)
+    if status >= 400:
+        return f"[visit] Monid provider HTTP {status} for {url}"
+
+    results = run["output"].get("results", [])
+    text = results[0]["text"].strip() if results else ""
+    return text or "[visit] Monid returned no readable content"
 
 
 async def fetch_page(url: str) -> str:
@@ -223,14 +272,16 @@ async def summarize_content(content: str, goal: str, max_retries: int = 2) -> st
 
 
 def _evidence_items_from_extraction(
-    extraction: ExtractionResult, url: str
+    extraction: ExtractionResult, url: str, *, monid_enabled: bool = False
 ) -> list[EvidenceItem]:
     evidence_text = extraction.evidence if extraction.parsed else extraction.raw
     if not evidence_text or evidence_text.startswith("The webpage content could not"):
         return []
+    # Python 3.11 requires inline global flags to be at the start of the pattern.
+    separator = r"(?m)\n\s*\n|^[-*]\s+" if monid_enabled else r"\n\s*\n|(?m)^[-*]\s+"
     chunks = [
         chunk.strip()
-        for chunk in re.split(r"\n\s*\n|(?m)^[-*]\s+", evidence_text)
+        for chunk in re.split(separator, evidence_text)
         if len(chunk.strip()) >= 20
     ]
     if not chunks and len(evidence_text.strip()) >= 20:
@@ -250,8 +301,13 @@ def _evidence_items_from_extraction(
 async def visit_page_result(url: str, goal: str) -> ToolResult:
     """Visit a single webpage and return extracted information.
     Tries Jina Reader API first, falls back to httpx + BeautifulSoup."""
-    # Try Jina Reader API first (if enabled)
-    text = await fetch_page_jina(url) if JINA_ENABLED else "[visit] Jina disabled"
+    # Try Monid or Jina Reader before direct fetching.
+    monid_enabled = bool(os.getenv("MONID_API_KEY"))
+    text = (
+        await fetch_page_jina(url)
+        if JINA_ENABLED or monid_enabled
+        else "[visit] Jina disabled"
+    )
 
     if text.startswith("[visit]"):
         # Jina disabled or failed, fall back to httpx + BeautifulSoup
@@ -280,7 +336,7 @@ async def visit_page_result(url: str, goal: str) -> ToolResult:
         )
 
     extraction = await summarize_content_result(text, goal)
-    evidence_items = _evidence_items_from_extraction(extraction, url)
+    evidence_items = _evidence_items_from_extraction(extraction, url, monid_enabled=monid_enabled)
     return ToolResult(
         content=(
             f"The useful information in {url} for user goal {goal} as follows:\n\n"
