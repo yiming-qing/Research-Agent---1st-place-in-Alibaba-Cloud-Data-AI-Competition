@@ -258,6 +258,12 @@ pip install -r requirements.txt
 | `NO_NEW_EVIDENCE_THRESHOLD` | 开始干预的连续无新证据轮数，默认 `2` |
 | `FORCE_CONVERGE_THRESHOLD` | 允许强制收敛的连续无新证据轮数，默认 `5` |
 
+#### 使用 Monid（可选）
+
+在 `.env` 中设置 `MONID_API_KEY`，网页访问工具会通过 Monid 调用 TinyFish 获取 Markdown。
+此方式无需配置 Jina Reader 密钥，抓取失败时仍会尝试直接访问网页。
+接口说明见 [Monid 文档](https://docs.monid.ai)。
+
 ### 5.3 模型使用
 
 | 模型 | 用途 | 说明 |
